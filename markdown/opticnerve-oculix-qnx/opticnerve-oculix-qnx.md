@@ -8,10 +8,13 @@ published: 2026-11-18
 featured: false
 status: draft
 authors: David Young
-feedback_link: https://github.com/qnx/codelabs/issues
+feedback_link: https://github.com/davidyoung8196504567-sudo/OpticNerve/issues
 
 <!--
-Draft for review, 2026-11-18. Before publishing: run every step on a fresh quick-start image exactly as written,
+The master copy is docs/codelab/opticnerve-oculix-qnx.md in the OpticNerve repository; host/tools/codelab_sync.py
+copies it to a qnx/codelabs checkout's markdown/opticnerve-oculix-qnx/, and the host tests check the two are the same.
+Draft for review, 2026-11-18; brought up to date 2026-11-26; the DVFS step added 2026-12-11 (start at boot with the launcher panel, the agent's
+pointer arrow, the Q key chord, viewers and tests taking turns at the input). Before publishing: run every step on a fresh quick-start image exactly as written,
 set `published` to the day it goes live, and point feedback_link at qnx/codelabs/issues if it is submitted there.
 -->
 
@@ -24,15 +27,16 @@ The HMI on an instrument cluster, an infusion pump or a factory panel is often t
 
 In this codelab you give them that way in. You'll build **OpticNerve**, a small native agent for QNX 8.0. You'll put it on a Raspberry Pi 5 and drive the Pi's screen from your laptop with **OculiX**, the open-source successor of SikuliX.
 
-The agent reads the display through QNX Screen and injects pointer and keyboard input through it. It serves both over VNC on port 5901. It also answers scripts on the target through a QNX resource manager, `/dev/opticnerve`, which can tell a test when the screen has settled.
+The agent reads the display through QNX Screen and injects pointer and keyboard input through it. It serves both over VNC on port 5901. It also answers scripts on the target through a QNX resource manager, `/dev/opticnerve`, which can tell a test when the screen has settled. With it comes a **launcher panel**: a full-screen page of tiles for the image's apps that a viewer or a test can click. Both start with the Pi.
 
 ### What you'll learn
 
 - How to build a QNX Screen application and a resource manager with `qcc`
-- How to install, start and remove the agent on a Pi 5 without changing anything else on the target
+- How to install the agent on a Pi 5, make it part of the image's startup with its launcher panel, and take it all off again
 - How to run an OculiX test against a QNX screen, and write a check of your own
 - How to make a test wait for the screen instead of sleeping for a guessed time
 - Optionally, how a Claude Code session on the target can watch your test runs for errors that never reach the screen
+- Optionally, how to let the Pi 5's clock go up to 2400 MHz with a DVFS manager, and watch it on a power panel
 
 ### What you'll need
 
@@ -177,11 +181,12 @@ Duration: 5:00
     cd ..
     ```
 
-    This gives you three programs in `agent/build/aarch64le/`:
+    This gives you four programs in `agent/build/aarch64le/`:
 
     | Program | What it is |
     |---|---|
     | `opticnerve` | The agent and its subcommands |
+    | `launch_panel` | The launcher panel: a tile for each app of the image's launcher, plus the demo panel and, when installed, the power panel |
     | `core_test` | The protocol and scheduling tests |
     | `demo_panel` | A small instrument panel to test against |
 
@@ -194,43 +199,65 @@ Take a minute to look at `agent/qnx/`:
 - **`serve.c`:** one thread on a QNX dispatch loop (`dispatch_create()`). Network sockets arrive as select events (`select_attach()`). Screen's change notification, a timer and signals arrive as pulses (`pulse_attach()`). The display is read with `screen_read_display()`, and input is injected with `screen_inject_event()`.
 - **`device.c`:** `/dev/opticnerve`, a resource manager (`resmgr_attach()`) on the same loop. It serves status, wait and capture requests alongside the VNC clients, with no locks.
 - **`cli.c`:** the subcommands you'll use below. Each sends a `devctl()` message to the agent through `/dev/opticnerve` and gives up after a time limit.
+- **`agent/demo/launch_panel.c`:** reads the image's launcher configuration and draws the tiles as a Screen window; icons are loaded with `libimg` (`img_load_file()`). A tile starts its app as the image's own launcher would.
 
 ---
 
-## Install and start it on the Pi
-Duration: 3:00
+## Install it and make it part of the Pi's startup
+Duration: 6:00
 
-1. Install the agent. This copies it to `/data/opticnerve/` and sets its VNC password:
+1. Install the agent. This copies it, the launcher panel and the panel's icon to `/data/opticnerve/`, and sets the agent's VNC password:
 
     ```bash
     python host/tools/opticnerve_deploy.py install
     ```
 
-    The script prints the SHA-256 of the binary it installed. Keep it with your test results, so you always know which build was tested.
+    The script prints the SHA-256 of each file it installed. Keep them with your test results, so you always know which build was tested.
 
-2. Start it. It runs as root, because reading the display and injecting input need it, and listens on port 5901:
+2. Copy the demo panel to the Pi. The launcher panel shows a tile for it when it's there:
 
     ```bash
-    python host/tools/opticnerve_deploy.py start
+    scp agent/build/aarch64le/demo_panel qnxuser@$ON_HOST:/data/home/qnxuser/
+    ssh qnxuser@$ON_HOST 'chmod +x /data/home/qnxuser/demo_panel'
+    ```
+
+3. Make the agent and the launcher panel start with the Pi:
+
+    ```bash
+    python host/tools/opticnerve_deploy.py boot on -logintimeout=0
+    ```
+
+    This adds two lines near the end of the image's startup script, `/system/etc/startup/post_startup.sh`. They run `/data/opticnerve/etc/boot.sh` once Screen is up, which starts the launcher panel over the image's own launcher, then the agent. The command prints the change as a diff and keeps the script as it was in `post_startup.sh.orig-opticnerve`. `-logintimeout=0` gives you as long as you like to type the VNC password into a viewer, which is handy on a test bench. Without it, a login has 60 seconds.
+
+4. Restart the Pi, from its power supply or over SSH (QNX's `shutdown` restarts by default, and `sudo` asks for the `qnxuser` password):
+
+    ```bash
+    ssh -t qnxuser@$ON_HOST sudo shutdown
+    ```
+
+    About half a minute later the monitor shows the OpticNerve launcher. Check what came up:
+
+    ```bash
+    python host/tools/opticnerve_deploy.py boot
     python host/tools/opticnerve_deploy.py status
     ```
 
-    `status` shows the agent's version, process ID, display and clients.
+    `boot` shows the startup lines and whether a launcher panel is running. `status` shows the agent's version, process ID, display and clients.
 
 > aside positive
 >
-> Everything lives in `/data/opticnerve/`. Nothing else on the target is changed, and the image's own services keep running as they were.
+> **What starts at boot:** the agent, as root because reading the display and injecting input need it, listening on port 5901; and the launcher panel, full screen, with a tile for each app of the image's launcher plus the demo panel (and the power panel, when you install it in **Going further: let the Pi 5 run at up to 2400 MHz**). A click on a tile, from the Pi's mouse, a viewer or a test, starts that app. Everything lives in `/data/opticnerve/`. The two lines in the startup script are the only change outside it, and `python host/tools/opticnerve_deploy.py boot off` takes them out again.
 
 ---
 
 ## See the screen
 Duration: 2:00
 
-Point any VNC viewer at your Pi's address, port `5901`, and log in with your VNC password. You should see the Pi's monitor.
+Point any VNC viewer at your Pi's address, port `5901`, and log in with your VNC password. You should see the Pi's monitor, with the OpticNerve launcher on it.
 
-> aside negative
->
-> Before you open apps from the launcher through the viewer, read [Known Issues And Workarounds](#9): OpticNerve's clicks on the quick start launcher work once, and after that you click a tile with the Pi's own mouse to bring them back. The same page shows how to make the viewer draw a pointer, and why a test's clicks do nothing while your viewer holds the input.
+- The agent draws its own pointer arrow in your viewer, exactly where your clicks land.
+- Click a tile to open an app.
+- Your laptop keeps Alt+Tab for itself, so the launcher's hint line gives you a chord instead. To switch apps on the Pi, hold **Q** and tap **N**. To close the selected app, hold **Q** and **N**, then press **X**.
 
 Or grab one frame with the snapshot tool from the repository:
 
@@ -245,11 +272,10 @@ Open `frame.png`. The agent sends 32-bit pixels read straight from the display, 
 ## Run your first OculiX test
 Duration: 6:00
 
-1. Copy the demo panel to the Pi and start it over SSH:
+1. Start the demo panel over SSH:
 
     ```bash
-    scp agent/build/aarch64le/demo_panel qnxuser@$ON_HOST:/data/home/qnxuser/
-    ssh qnxuser@$ON_HOST 'cd /data/home/qnxuser; chmod +x demo_panel; nohup ./demo_panel 600 > demo.log 2>&1 < /dev/null &'
+    ssh qnxuser@$ON_HOST 'cd /data/home/qnxuser; nohup ./demo_panel 600 > demo.log 2>&1 < /dev/null &'
     ```
 
     A full-screen panel appears on the monitor:
@@ -258,7 +284,7 @@ Duration: 6:00
     - a lamp;
     - a text line.
 
-    It closes itself after 600 seconds. We start it over SSH, not from a launcher tile, so the test works whatever ran on the Pi before (see [Known Issues And Workarounds](#9)). If you have a VNC viewer open, close it or make it view-only first, or the test's clicks won't reach the Pi.
+    It closes itself after 600 seconds. The launcher has a tile for it too, but a test starts it over SSH so that it begins from a known state (count 0, lamp green, no text), whatever ran on the Pi before. You can keep a VNC viewer open to watch: the viewer and the test take turns at the Pi's input. Leave the viewer's mouse alone while the test runs, though, because moving it moves the Pi's pointer under the test.
 
 2. Run the demo test from the repository root:
 
@@ -396,7 +422,95 @@ screen saved: demo-out/stop-path-1_alert.png
 end 09:55:39 UTC; STOPPED ON ALERT; test exit 143
 ```
 
-To try it yourself, follow QNX's codelab on your Pi. It opens the Developer Desktop from the launcher: do that with the Pi's own mouse, or see [Known Issues And Workarounds](#9) if you use a VNC viewer. Then describe to Claude what your tests run and what should never happen during a run, and ask it for a watcher that writes incidents to a file your test harness can read.
+To try it yourself, follow QNX's codelab on your Pi. It opens the Developer Desktop, which has a tile on the OpticNerve launcher. Then describe to Claude what your tests run and what should never happen during a run, and ask it for a watcher that writes incidents to a file your test harness can read.
+
+---
+
+## Going further: let the Pi 5 run at up to 2400 MHz
+Duration: 8:00
+
+The quick-start image runs the Pi 5's Arm cores at 1500 MHz, and has no DVFS manager to change that. So we wrote one: `dvfsmgr-rpi5`, in the OpticNerve repository. It serves QNX's DVFS interface (`<hw/dvfs_api.h>`) on `/dev/dvfs`, and sets the clock among a table of levels, 1500 to 2400 MHz, through the firmware's mailbox tool.
+
+A program that sets the clock and the core voltage of a board has to be safe first, so it was designed before any code was written, and reviewed at every stage by agents on other machines of our fleet. Between 30 November and 7 December 2026 that came to 43 review rounds: the design, then the manager and its guardian, the power panel's launcher tile, the start at boot, and a fix to the start at boot. Each round's findings were fixed and the fixes reviewed again, until a round found nothing more to fix. The manager's tests on the Pi (`tests/regression/test_dvfs.py`) stop it, kill it, freeze it and swamp the CPUs at high priority, all on purpose, and check that the clock comes back to 1500 MHz each time.
+
+- **Auto**, the default: when the busiest CPU is above 80 % the clock goes to the highest level, and after 2 seconds below 30 % it steps down one level.
+- **A temperature cap:** every level above 1500 MHz is off from 70 °C, and on again below 65 °C.
+- **A guardian:** whenever the manager ends, its script `dvfsmgr.sh` sets 1500 MHz again and reads it back.
+
+Two power panels show it: one on the Pi's screen, one on your laptop. Each can hold a level of your choice while it's open.
+
+1. Build it, in the terminal where you built the agent (the SDP's environment set):
+
+    ```bash
+    cd dvfs
+    make
+    cd ..
+    ```
+
+    This gives you four programs in `dvfs/build/aarch64le/`:
+
+    | Program | What it is |
+    |---|---|
+    | `dvfsmgr-rpi5` | The manager, run as root; `dvfs/qnx/dvfsmgr.sh` starts, stops and guards it |
+    | `dvfs_hold` | A client: read the manager's status, hold a level, and serve the laptop's panel |
+    | `power_panel` | The power panel for the Pi's screen |
+    | `dvfs_core_test` | The tests of the manager's policy |
+
+2. Install it on the Pi:
+
+    ```bash
+    python host/tools/opticnerve_deploy.py dvfs install
+    ```
+
+    This copies the four programs and `dvfsmgr.sh` to `/data/opticnerve/dvfs/bin/`, owned by root, and prints the SHA-256 of each. It starts nothing.
+
+3. Start the manager with the Pi. Run `boot on` again with the options you gave it before, plus `-dvfs`, then restart the Pi:
+
+    ```bash
+    python host/tools/opticnerve_deploy.py boot on -dvfs -logintimeout=0
+    ssh -t qnxuser@$ON_HOST sudo shutdown
+    ```
+
+    The manager starts with the levels 2400, 2200, 2000, 1800 and 1500 MHz, about two minutes after the Pi boots, and on purpose. For its first 60 seconds the Pi's firmware runs its own boost from boot (`initial_turbo=60` in the image's boot configuration), and that ends early when something sets a clock rate. What a clock request does during that time hasn't been measured, so the start at boot waits 120 seconds, twice the firmware's 60, before the manager makes its first clock request. If you start it by hand with `dvfsmgr.sh start`, wait those two minutes after boot as well. The wait runs in the background, so the agent and the launcher start as quickly as before. Then check it:
+
+    ```bash
+    python host/tools/opticnerve_deploy.py dvfs
+    ```
+
+    You should see `dvfsmgr.sh: running`, `mode auto`, the clock in `rate_hz` and the temperature in `temp_mc` (thousandths of a degree).
+
+4. Open the Pi's power panel: click the **Power Panel** tile on the OpticNerve launcher, from the Pi's mouse or a VNC viewer. It shows the clock, the mode, the throttle state, the temperature, the core voltage and the fan, a bar per CPU and a two-minute graph. Click a level to hold it, and **Auto** to give the choice back to the manager. Closing the panel with the **X** at its top right also ends its hold.
+
+5. Open the power panel on your laptop. It needs Python with tkinter (in the python.org installer on Windows and macOS; `sudo apt install python3-tk` on Ubuntu) and an SSH key the Pi accepts, because it keeps one SSH session open to the Pi. If you don't have a key yet:
+
+    ```bash
+    ssh-keygen -t ed25519                     # accept the defaults
+    cat ~/.ssh/id_ed25519.pub | ssh qnxuser@$ON_HOST 'mkdir -p .ssh && chmod 700 .ssh && cat >> .ssh/authorized_keys && chmod 600 .ssh/authorized_keys'
+    ```
+
+    Then start the panel:
+
+    ```bash
+    python host/dvfs_panel/dvfs_panel.py --host $ON_HOST
+    ```
+
+    It runs `dvfs_hold -serve` on the Pi over that session. A level you hold from it ends when you close the window or the connection drops. `--sim` shows the panel with a simulated Pi, with no connection.
+
+> aside positive
+>
+> **Load it and watch:** keep all four cores busy for 30 seconds, one loop each (one loop alone moves between the cores and keeps none of them above 80 %):
+>
+> ```bash
+> ssh qnxuser@$ON_HOST 'for i in 1 2 3 4; do (while :; do :; done) & done; sleep 30; kill $(jobs -p)'
+> ```
+>
+> In Auto the clock line on the graph goes up to 2400 MHz within a few seconds, and steps down again, a level at a time, once the loops end.
+
+> aside negative
+>
+> Setting a level, from either panel, needs the Pi's user in the `mbox` group, the group of the firmware's mailbox. `qnxuser` is in it on the quick-start image; `dvfs install` says so if yours isn't.
+
+To take the manager off again, see **Clean up**.
 
 ---
 
@@ -405,50 +519,29 @@ Duration: 3:00
 
 Known issues of OpticNerve that we found while writing this codelab, and what to do about them.
 
-### OpticNerve's clicks on the quick start launcher work once
+### Your viewer's mouse moves the Pi's pointer during a test
 
-This is a known issue of OpticNerve's input with this specific launcher, the one on the QNX 8.0 quick start image for the Pi 5.
+**What you see:** a test that passes on its own fails, or clicks in the wrong place, while someone uses a VNC viewer.
 
-**What you see:** you click a tile on the launcher (for example **Terminal** or **Developer Desktop**) through OpticNerve, from a VNC viewer or an OculiX script, and the app opens. Later, back on the launcher, OpticNerve's clicks on its tiles do nothing, though the launcher is on the screen.
+**Why:** the agent takes input from whichever client sends it, so a viewer and a test take turns at the Pi's pointer and keyboard. A click or a drag is never split between them: while one client holds a button or a key, the others' input is dropped, and `opticnerve status` on the Pi counts it as `pointer_dropped` or `keys_dropped`.
 
-**When it happens:** after an app was opened by an OpticNerve click, once the launcher is back in front, whether the app was closed or you switched away from it with Alt+Tab. Apps opened with the Pi's own mouse don't cause it. OpticNerve's clicks still reach every other window, so the demo panel and your own apps keep working.
+**What to do:** keep your hands off the viewer while a test runs. Watching is fine.
 
-**What to do:**
+### A viewer left at its password prompt holds a login slot
 
-- With a USB mouse plugged into the Pi, click any tile on the Pi itself. As soon as one app has been opened that way, OpticNerve's clicks work on the launcher again.
-- In tests, don't open apps from the launcher's tiles. Start them over SSH, as this codelab does with the demo panel, so a test doesn't depend on what ran before it:
+**What you see:** a new connection is refused at once, though no one is logged in.
 
-    ```bash
-    ssh qnxuser@$ON_HOST 'cd /data/home/qnxuser; nohup ./demo_panel 600 > demo.log 2>&1 < /dev/null &'
-    ```
+**Why:** with `boot on -logintimeout=0`, as in this codelab, the agent waits as long as it takes for a password. Two viewers left at their password prompts hold both login slots, and the agent refuses further connections until one of them logs in or closes (`refused_at_accept` in `opticnerve status`).
 
-### No mouse pointer in the VNC viewer
-
-**What you see:** the viewer shows the Pi's screen but no pointer, so you have to look at the Pi's monitor to see where you are.
-
-**Why:** the agent sends the screen's pixels but not the pointer's shape, and the pointer isn't part of the display it reads.
-
-**What to do:** tell the viewer to draw your laptop's own pointer. With TigerVNC:
-
-```bash
-vncviewer AlwaysCursor=1 CursorType=System $ON_HOST::5901
-```
-
-The pointer you see is exactly where your clicks land.
-
-### A test's clicks and keys do nothing while a viewer is open
-
-**What you see:** a test runs, finds its buttons, but the screen doesn't change, and `opticnerve status` on the Pi shows `keys_dropped` going up.
-
-**Why:** the agent takes input from one client at a time: the first one that clicks or types, until it disconnects. If you clicked in your viewer, the viewer owns the input.
-
-**What to do:** close the viewer before running a test, or open it view-only, which still shows the screen (TigerVNC: add `ViewOnly=1`).
+**What to do:** close viewers you're not using. Or turn on the default limit, where an unanswered prompt fails after 60 seconds with the reason "login timed out": run `python host/tools/opticnerve_deploy.py boot on` without the option, then restart the Pi.
 
 ### Alt+Tab in the viewer switches windows on your laptop
 
 **What you see:** Alt+Tab switches your laptop's windows instead of the Pi's.
 
-**What to do:** your laptop's operating system takes the keys before the viewer sees them. Switch windows on the Pi with its own keyboard, or close the viewer and send the keys from a script, which goes through the agent:
+**Why:** your laptop's operating system takes the keys before the viewer sees them.
+
+**What to do:** use the agent's chord from the viewer. Hold **Q** and tap **N** for Alt+Tab on the Pi; hold **Q** and **N**, then press **X**, to close the selected app. From a script, send the keys through the agent:
 
 ```bash
 python host/tools/vnc_input.py $ON_HOST:5901 "$ON_VNC_PASSWORD" combo:0xffe9+0xff09
@@ -456,19 +549,36 @@ python host/tools/vnc_input.py $ON_HOST:5901 "$ON_VNC_PASSWORD" combo:0xffe9+0xf
 
 (`0xffe9` is Alt, `0xff09` is Tab.)
 
+### OpticNerve's clicks on the image's own launcher work once
+
+The OpticNerve launcher covers the image's own launcher, so you'll only meet this one if you close ours with the **X** at its top right.
+
+**What you see:** on the image's own launcher, a click through OpticNerve opens an app once. Later, back on that launcher, OpticNerve's clicks on its tiles do nothing.
+
+**What to do:** bring the OpticNerve launcher back with `sh host/tools/launch_panel.sh start`, or restart the Pi. A click on any tile with the Pi's own mouse also makes OpticNerve's clicks work there again.
+
 ---
 
 ## Clean up
 Duration: 1:00
 
-Stop the demo panel and take the agent off the Pi:
+If you installed the DVFS manager, take it off first. `boot off` stops the Pi starting it (and the agent), and `dvfs undo` stops it, which sets the clock back to 1500 MHz, and deletes it with its log:
+
+```bash
+python host/tools/opticnerve_deploy.py boot off
+python host/tools/opticnerve_deploy.py dvfs undo
+```
+
+Then stop the demo panel and take OpticNerve off the Pi:
 
 ```bash
 ssh qnxuser@$ON_HOST 'slay -f demo_panel; rm -f /data/home/qnxuser/demo_panel /data/home/qnxuser/demo.log'
 python host/tools/opticnerve_deploy.py undo
 ```
 
-`undo` stops the agent and deletes `/data/opticnerve/`. The target is as it was before you started.
+`undo` stops the agent, the launcher panel and the apps it started, takes the two lines out of the image's startup script (it is then as it was, and the backup is deleted), and deletes `/data/opticnerve/`. The target is as it was before you started.
+
+To keep OpticNerve installed but stop it starting with the Pi, run `python host/tools/opticnerve_deploy.py boot off` instead.
 
 ---
 
